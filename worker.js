@@ -109,7 +109,67 @@ function calc(z, price, lot, c) {
         qty*price>=Number(lot.minNotionalValue) && qty>0 && rr>=c.rr)) return null;
   return {qty, step, rr, loss:qty*loss, gain:qty*gain};
 }
-async function scan(env) {
+const scenarioName=z=>z.strategy==="BREAKOUT"?"Пробой":"EMA20";
+function explainSetup(h,x,tick,classic,expanded,breakout) {
+  const close=h.at(-1).c, a=x.at(-1), prev=x.at(-2);
+  const f=ema(h,50).at(-1), s=ema(h,200).at(-1);
+  const dir=close>f&&f>s?1:close<f&&f<s?-1:0;
+  const n=v=>nfmt(v,tick);
+  const parts=["4H: "+(dir===1?"лонг":dir===-1?"шорт":"нет направления")+
+    " (закрытие "+n(close)+", EMA50 "+n(f)+", EMA200 "+n(s)+")."];
+  if(!dir){
+    parts.push("Ход проверки: цена, EMA50 и EMA200 не выстроились в одну сторону. Сетап 15m не оценивается.");
+    return parts;
+  }
+  const short=dir<0, e=ema(x,20), edge=short?prev.l:prev.h;
+  if(classic)parts.push("EMA20: формация подтверждена.");
+  else if(short?prev.c<e.at(-2):prev.c>e.at(-2))
+    parts.push("EMA20: предыдущая свеча не закрылась с нужной стороны средней.");
+  else if(short?a.c>=e.at(-1):a.c<=e.at(-1))
+    parts.push("EMA20: закрытие 15m "+n(a.c)+" не вернулось "+(short?"ниже":"выше")+" EMA20 "+n(e.at(-1))+".");
+  else if(short?a.c>=edge:a.c<=edge)
+    parts.push("EMA20: закрытие 15m "+n(a.c)+" не пробило "+(short?"минимум ":"максимум ")+n(edge)+" прошлой свечи.");
+  else parts.push("EMA20: подтверждение есть, но впереди нет подходящей цели по структуре.");
+  const prev24=x.slice(-25,-1), hi=Math.max(...prev24.map(b=>b.h)), lo=Math.min(...prev24.map(b=>b.l));
+  const avg=prev24.reduce((sum,b)=>sum+b.h-b.l,0)/24, pad=Math.max(tick,avg*.10);
+  const threshold=short?roundDown(lo-pad,tick):roundUp(hi+pad,tick);
+  parts.push("Диапазон 6ч: "+n(lo)+"–"+n(hi)+". Для пробоя "+(short?"вниз":"вверх")+" нужно закрытие "+(short?"не выше ":"не ниже ")+n(threshold)+".");
+  if(!expanded)parts.push("Пробой выключен: это справочный уровень.");
+  else if(breakout)parts.push("Пробой: формация подтверждена.");
+  else if(short?a.c>lo-pad:a.c<hi+pad)
+    parts.push("Пробой: закрытие 15m "+n(a.c)+" не дошло до уровня подтверждения.");
+  else if(!(a.h>a.l)|| (short?(a.o-a.c)<.60*avg||(a.c-a.l)>(a.h-a.l)/3:
+                                      (a.c-a.o)<.60*avg||(a.h-a.c)>(a.h-a.l)/3))
+    parts.push("Пробой: уровень пройден, но тело свечи или положение закрытия не подтверждают импульс.");
+  else parts.push("Пробой: импульс есть, но впереди нет подходящей цели по структуре.");
+  return parts;
+}
+function explainPlan(z,price,lot,c,tick) {
+  const n=v=>nfmt(v,tick), label=scenarioName(z)+": ";
+  const long=z.long,d=long?1:-1;
+  if(!Number.isFinite(price)||price<=0)return label+"Bybit не вернул подходящую котировку.";
+  if(z.breakLevel!==undefined&&(long?price<=z.breakLevel:price>=z.breakLevel))
+    return label+"котировка "+n(price)+" вернулась к границе "+n(z.breakLevel)+" или внутрь диапазона.";
+  const [lo,hi]=long?[z.sl,z.tp]:[z.tp,z.sl];
+  const e=price*(1+d*c.slip), s=z.sl*(1-d*c.slip);
+  if(!(lo<price&&price<hi&&lo<e&&e<hi))return label+"котировка "+n(price)+" с учётом проскальзывания вне зоны между SL и TP.";
+  const distance=Math.abs(price/z.trigger-1);
+  if(distance>.0025)return label+"котировка ушла на "+(distance*100).toFixed(2)+"% от закрытия 15m; предел 0,25%.";
+  const loss=d*(e-s)+e*c.entry+s*c.exit, gain=d*(z.tp-e)-e*c.entry-z.tp*c.exit;
+  const rr=gain/loss;
+  if(rr<c.rr)return label+"чистый R/R "+(rr>0?"1:"+rr.toFixed(2):"не положительный")+"; порог 1:"+c.rr+".";
+  const step=Number(lot.qtyStep), minQty=Number(lot.minOrderQty), minValue=Number(lot.minNotionalValue), cap=Number(lot.maxMktOrderQty);
+  if(!(step>0&&minQty>=0&&minValue>=0&&cap>0))return label+"нет корректных ограничений объёма от Bybit.";
+  const min=Math.max(step,roundUp(Math.max(minQty,minValue/price),step));
+  const risk=loss*min,budget=c.balance*c.risk, funds=(e*(1+c.entry)+Math.max(e,s,z.tp)*c.exit)*min;
+  const failures=[];
+  if(min>cap)failures.push("минимальный объём больше максимума Bybit");
+  if(risk>budget+1e-10)failures.push("риск "+risk.toFixed(3)+" USDT выше лимита "+budget.toFixed(3)+" USDT");
+  if(funds>c.balance+1e-10)failures.push("нужно "+funds.toFixed(2)+" USDT при "+c.balance.toFixed(2)+" USDT в настройках (1×)");
+  return label+"для минимального ордера "+nfmt(min,step)+" BTC "+(failures.length?failures.join("; "):"расчётный объём не проходит после округления до шага Bybit")+".";
+}
+
+async function scan(env, detailed=false) {
   const c=params(env);
   const [spec,r15,r4]=await Promise.all([
     market("instruments-info"),market("kline",{interval:15,limit:400}),
@@ -124,21 +184,33 @@ async function scan(env) {
   const expanded=env.SIGNAL_MODE==="expanded";
   const fresh=expanded?breakoutSetup(h,x,tick):null;
   const choices=[classic,fresh].filter(Boolean);
-  const no = reason => ({end,text:null,status:"BTCUSDT | "+at(end)+"\nНет сигнала: "+reason});
+  const no = (reason,tail=[]) => {
+    const status="BTCUSDT | "+at(end)+"\nНет сигнала: "+reason;
+    const details=detailed?[...explainSetup(h,x,tick,classic,expanded,fresh),...tail]:[];
+    return {end,text:null,status,detail:details.length?status+"\n\n"+details.join("\n"):status};
+  };
   if (!choices.length) return no(expanded?"нет подтверждённого возврата за EMA20 или пробоя диапазона.":"нет подтверждённого сетапа 4H/15m.");
   const now=r15.result.list.find(a=>+a[0]===end);
   if (!now) throw Error("Нет текущей свечи для проверки отмены.");
   const valid=choices.filter(z=>+now[3]>Math.min(z.sl,z.tp)&&+now[2]<Math.max(z.sl,z.tp));
-  if(!valid.length)return no("свеча уже коснулась SL или TP после подтверждения.");
+  const timedOut=()=>choices.filter(z=>!valid.includes(z)).map(z=>{
+    const stop=z.long?+now[3]<=z.sl:+now[2]>=z.sl;
+    const target=z.long?+now[2]>=z.tp:+now[3]<=z.tp;
+    const levels=[stop?"SL "+nfmt(z.sl,tick):"",target?"TP "+nfmt(z.tp,tick):""].filter(Boolean).join(" и ");
+    return scenarioName(z)+": после закрытия свечи цена уже коснулась "+levels+".";
+  });
+  if(!valid.length)return no("свеча уже коснулась SL или TP после подтверждения.",detailed?timedOut():[]);
   const qr=await market("tickers");
   if (!(end<=qr.time && qr.time<end+M15 && Math.abs(Date.now()-qr.time)<120000))
     throw Error("Котировка устарела.");
   const q=qr.result.list[0];
-  const result=valid.map(z=>{
+  const planned=valid.map(z=>{
     const price=Number(z.long?q.ask1Price:q.bid1Price);
     return {z,price,p:calc(z,price,s.lotSizeFilter,c)};
-  }).find(x=>x.p);
-  if (!result) return no("цена ушла, чистый R/R ниже порога или объём меньше минимума.");
+  });
+  const result=planned.find(x=>x.p);
+  if (!result) return no("ни один подтверждённый сетап не прошёл расчёт сделки.",
+    detailed?[...timedOut(),...planned.map(x=>explainPlan(x.z,x.price,s.lotSizeFilter,c,tick))]:[]);
   const {z,price,p}=result;
   const text=[
     "BTCUSDT | "+(z.long?"LONG":"SHORT")+" | "+at(end),
@@ -400,8 +472,8 @@ async function telegramUpdate(r,e,ctx) {
     let response;
     try {
       if(command===journalButton || command==="/journal") return await send(e,"Виртуальный журнал · 7 дней\n"+sayStats(await journalRows(e),true),keyboard);
-      const result=await scan(e);
-      response="Проверка по запросу\n"+result.status;
+      const result=await scan(e,true);
+      response="Проверка по запросу\n"+(result.detail||result.status);
     } catch (err) {
       response="Не удалось проверить рынок: "+err.message;
     }
