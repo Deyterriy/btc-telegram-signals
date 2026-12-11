@@ -121,18 +121,66 @@ async function tg(e,method,data) {
   if (!j.ok) throw Error("Telegram отклонил запрос.");
   return j.result;
 }
-const send = (e,text) => {
+const send = (e,text,extra={}) => {
   if (!/^[1-9]\d{0,15}$/.test(e.CHAT_ID||"")) throw Error("Добавь CHAT_ID своего личного чата.");
-  return tg(e,"sendMessage",{chat_id:e.CHAT_ID,text});
+  return tg(e,"sendMessage",{chat_id:e.CHAT_ID,text,...extra});
 };
 const plain=(text,status=200)=>new Response(text,{status,headers:{
   "content-type":"text/plain; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"}});
-const form='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><h2>BTCUSDT private setup</h2><form method="post"><label>Код настройки <input type="password" name="key" required></label> <select name="action"><option value="link">Узнать CHAT_ID</option><option value="test">Тест Telegram и Bybit</option></select> <button>Запустить</button></form>';
+const form='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><h2>BTCUSDT private setup</h2><form method="post"><label>Код настройки <input type="password" name="key" required></label> <select name="action"><option value="link">Узнать CHAT_ID</option><option value="test">Тест Telegram и Bybit</option><option value="enable_keyboard">Включить кнопку в Telegram</option></select> <button>Запустить</button></form>';
 function same(a,b) {
   if (a.length!==b.length) return false;
   let diff=0;
   for(let i=0;i<a.length;i++) diff|=a.charCodeAt(i)^b.charCodeAt(i);
   return diff===0;
+}
+const button = "Проверить сейчас";
+const keyboard = {reply_markup:{keyboard:[[{text:button}]],resize_keyboard:true,is_persistent:true}};
+const webhookPath = "/telegram-update";
+async function webhookSecret(e) {
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(e.BOT_TOKEN||"")) return "";
+  const bytes=new TextEncoder().encode("btc-telegram-webhook-v1:"+e.BOT_TOKEN);
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+  return [...digest].map(n=>n.toString(16).padStart(2,"0")).join("");
+}
+async function enableKeyboard(e,origin) {
+  if (!/^[1-9]\d{0,15}$/.test(e.CHAT_ID||"")) throw Error("Сначала настрой CHAT_ID.");
+  const secret=await webhookSecret(e);
+  if (!secret) throw Error("Добавь BOT_TOKEN как Secret.");
+  const url=origin+webhookPath;
+  const previous=await tg(e,"getWebhookInfo",{});
+  if (previous?.url && previous.url!==url)
+    throw Error("У бота уже настроен другой адрес для команд. Я его не менял.");
+  await tg(e,"setWebhook",{url,secret_token:secret,allowed_updates:["message"],max_connections:2});
+  await send(e,"✅ Кнопка подключена. Нажми «Проверить сейчас» или отправь /check. Автоматические сигналы остаются включены.",keyboard);
+  return plain("Кнопка отправлена в Telegram. Проверь «Проверить сейчас» или /check в личном чате бота.");
+}
+async function telegramUpdate(r,e,ctx) {
+  if (r.method!=="POST") return plain("Not found",404);
+  const expected=await webhookSecret(e);
+  const got=r.headers.get("X-Telegram-Bot-Api-Secret-Token")||"";
+  if (!expected || !same(got,expected)) return plain("Forbidden",403);
+  let u;
+  try { u=await r.json(); } catch { return plain("Invalid update",400); }
+  const m=u?.message;
+  if (!e.CHAT_ID || m?.chat?.type!=="private" || String(m.chat.id)!==e.CHAT_ID ||
+      m.from?.is_bot || String(m.from?.id)!==e.CHAT_ID) return plain("OK");
+  const command=(m.text||"").trim();
+  if (![button,"/check","/start","/help"].includes(command)) return plain("OK");
+  const task=(async()=>{
+    if (command==="/start" || command==="/help")
+      return send(e,"Нажми «Проверить сейчас» или отправь /check. Бот показывает сигналы, но ордера не выставляет.",keyboard);
+    let response;
+    try {
+      const result=await scan(e);
+      response="Проверка по запросу\n"+result.status;
+    } catch (err) {
+      response="Не удалось проверить рынок: "+err.message;
+    }
+    await send(e,response,keyboard);
+  })().catch(()=>console.warn("Telegram command: delivery failed"));
+  ctx.waitUntil(task);
+  return plain("OK");
 }
 async function admin(r,e) {
   const u=new URL(r.url);
@@ -148,6 +196,7 @@ async function admin(r,e) {
   if (!/^[A-Za-z0-9_-]{20,100}$/.test(e.SETUP_KEY||"") || !same(key,e.SETUP_KEY))
     return plain("Неверный код настройки.",403);
   try {
+    if (f.get("action")==="enable_keyboard") return await enableKeyboard(e,u.origin);
     if (f.get("action")==="link") {
       const updates=await tg(e,"getUpdates",{limit:100,timeout:0,allowed_updates:["message"]});
       const ids=[...new Set(updates.map(x=>x.message).filter(m=>m?.chat?.type==="private" &&
@@ -170,4 +219,9 @@ async function scheduled(controller,e) {
   if (result.end!==expected || Date.now()-controller.scheduledTime>180000) return;
   if (result.text || e.NO_SIGNAL==="1") await send(e,result.text||result.status);
 }
-export default { fetch:admin, scheduled };
+export default {
+  fetch(r,e,ctx) {
+    return new URL(r.url).pathname===webhookPath ? telegramUpdate(r,e,ctx) : admin(r,e);
+  },
+  scheduled
+};
