@@ -4,6 +4,9 @@
   "compatibility_date": "2025-11-01",
   "workers_dev": true,
   "keep_vars": true,
+  "kv_namespaces": [
+    { "binding": "JOURNAL", "id": "5f7d84b538c14738b578dcf59fbb8768" }
+  ],
   "triggers": {
     "crons": ["1,16,31,46 * * * *"]
   }
