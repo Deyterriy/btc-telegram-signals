@@ -1,0 +1,10 @@
+{
+  "name": "btc-telegram-signals",
+  "main": "worker.js",
+  "compatibility_date": "2025-11-01",
+  "workers_dev": true,
+  "keep_vars": true,
+  "triggers": {
+    "crons": ["1,16,31,46 * * * *"]
+  }
+}
