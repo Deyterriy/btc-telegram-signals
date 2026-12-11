@@ -317,8 +317,8 @@ async function journalPage(e) {
     "Новые сигналы после подключения KV, не сделки на бирже. Модель ждёт пересечения цены входа на минутных свечах после публикации. Стартовый неполный интервал пропускается. Возможны проскальзывание и расхождения с реальным исполнением.",rows);
 }
 
-const button = "Проверить сейчас";
-const keyboard = {reply_markup:{keyboard:[[{text:button}]],resize_keyboard:true,is_persistent:true}};
+const button = "Проверить сейчас", journalButton = "Журнал";
+const keyboard = {reply_markup:{keyboard:[[{text:button},{text:journalButton}]],resize_keyboard:true,is_persistent:true}};
 const webhookPath = "/telegram-update";
 async function webhookSecret(e) {
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(e.BOT_TOKEN||"")) return "";
@@ -335,7 +335,7 @@ async function enableKeyboard(e,origin) {
   if (previous?.url && previous.url!==url)
     throw Error("У бота уже настроен другой адрес для команд. Я его не менял.");
   await tg(e,"setWebhook",{url,secret_token:secret,allowed_updates:["message"],max_connections:2});
-  await send(e,"✅ Кнопка подключена. Нажми «Проверить сейчас» или отправь /check. Автоматические сигналы остаются включены.",keyboard);
+  await send(e,"✅ Кнопка подключена. «Проверить сейчас» — свежая проверка BTCUSDT. «Журнал» — сводка за 7 дней. Автоматические сигналы остаются включены.",keyboard);
   return plain("Кнопка отправлена в Telegram. Проверь «Проверить сейчас» или /check в личном чате бота.");
 }
 async function telegramUpdate(r,e,ctx) {
@@ -349,13 +349,13 @@ async function telegramUpdate(r,e,ctx) {
   if (!e.CHAT_ID || m?.chat?.type!=="private" || String(m.chat.id)!==e.CHAT_ID ||
       m.from?.is_bot || String(m.from?.id)!==e.CHAT_ID) return plain("OK");
   const command=(m.text||"").trim();
-  if (![button,"/check","/start","/help","/journal"].includes(command)) return plain("OK");
+  if (![button,journalButton,"/check","/start","/help","/journal"].includes(command)) return plain("OK");
   const task=(async()=>{
     if (command==="/start" || command==="/help")
-      return send(e,"Нажми «Проверить сейчас» или отправь /check. Бот показывает сигналы, но ордера не выставляет.",keyboard);
+      return send(e,"«Проверить сейчас» или /check — свежая проверка. «Журнал» или /journal — сводка за 7 дней. Ордера бот не выставляет.",keyboard);
     let response;
     try {
-      if(command==="/journal") return await send(e,"Виртуальный журнал · 7 дней\n"+sayStats(await journalRows(e),true),keyboard);
+      if(command===journalButton || command==="/journal") return await send(e,"Виртуальный журнал · 7 дней\n"+sayStats(await journalRows(e),true),keyboard);
       const result=await scan(e);
       response="Проверка по запросу\n"+result.status;
     } catch (err) {
