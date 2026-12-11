@@ -29,9 +29,9 @@ async function market(path, args = {}) {
 }
 function bars(raw, tf, end) {
   const xs = [...new Map(raw.filter(x => Number(x[0])+tf<=end)
-    .map(x => [Number(x[0]), { t:+x[0], h:+x[2], l:+x[3], c:+x[4] }])).values()].sort((a,b)=>a.t-b.t);
+    .map(x => [Number(x[0]), { t:+x[0], o:+x[1], h:+x[2], l:+x[3], c:+x[4] }])).values()].sort((a,b)=>a.t-b.t);
   if (xs.length < 201 || xs.at(-1).t+tf !== Math.floor(end/tf)*tf ||
-      xs.some((x,i) => !(x.l>0 && x.l<=x.c && x.c<=x.h) || (i && x.t-xs[i-1].t!==tf)))
+      xs.some((x,i) => !(x.l>0 && x.l<=Math.min(x.c,x.o) && Math.max(x.c,x.o)<=x.h) || (i && x.t-xs[i-1].t!==tf)))
     throw Error("Рыночные свечи устарели, повреждены или есть пропуск.");
   return xs;
 }
@@ -60,11 +60,45 @@ function setup(h,x,tick) {
       tp:roundUp(Math.max(...ext.map(z=>z.l))+tick,tick), trigger:a.c};
   return null;
 }
+function trendDirection(h) {
+  const close=h.at(-1).c, fast=ema(h,50).at(-1), slow=ema(h,200).at(-1);
+  return close>fast&&fast>slow?1:close<fast&&fast<slow?-1:0;
+}
+function breakoutSetup(h,x,tick,bias=trendDirection(h),j=h.length-1,i=x.length-1) {
+  if(!bias||i<24)return null;
+  const long=bias===1,a=x[i];
+  let hi=-Infinity,lo=Infinity,mean=0;
+  for(let k=i-24;k<i;k++){
+    const b=x[k];hi=Math.max(hi,b.h);lo=Math.min(lo,b.l);mean+=b.h-b.l;
+  }
+  mean/=24;
+  if(!(mean>0&&a.h>a.l))return null;
+  const level=long?hi:lo, pad=Math.max(tick,mean*.10);
+  if(long?!(a.c>=hi+pad&&a.c-a.o>=.60*mean&&(a.h-a.c)<=(a.h-a.l)/3):
+          !(a.c<=lo-pad&&a.o-a.c>=.60*mean&&(a.c-a.l)<=(a.h-a.l)/3))return null;
+  let tp=long?Infinity:-Infinity;
+  function pivots(candles,first,last,edge){
+    // Pivot and both confirmation candles must precede the signal (or be closed 4H candles).
+    for(let k=Math.max(2,first);k<=last-2;k++){
+      const p=candles[k], n1=candles[k-1], n2=candles[k-2], n3=candles[k+1], n4=candles[k+2];
+      if(long&&p.h>=edge+tick*2&&p.h<tp&&p.h>Math.max(n1.h,n2.h,n3.h,n4.h))tp=p.h;
+      if(!long&&p.l<=edge-tick*2&&p.l>tp&&p.l<Math.min(n1.l,n2.l,n3.l,n4.l))tp=p.l;
+    }
+  }
+  pivots(x,i-192,i-1,long?a.h:a.l);
+  pivots(h,j-119,j,long?a.h:a.l);
+  if(!Number.isFinite(tp))return null;
+  const buffer=Math.max(tick,mean*.15);
+  const sl=long?roundDown(Math.min(level,a.l)-buffer,tick):roundUp(Math.max(level,a.h)+buffer,tick);
+  const target=long?roundDown(tp-tick,tick):roundUp(tp+tick,tick);
+  return {long,sl,tp:target,trigger:a.c,breakLevel:level,strategy:"BREAKOUT"};
+}
 function calc(z, price, lot, c) {
   const {long, sl, tp, trigger}=z, d=long?1:-1;
   const [lo,hi]=long?[sl,tp]:[tp,sl];
   const e=price*(1+d*c.slip), stop=sl*(1-d*c.slip);
-  if (!(lo<price && price<hi && lo<e && e<hi) || Math.abs(price/trigger-1)>.0025) return null;
+  if (!(lo<price && price<hi && lo<e && e<hi) || Math.abs(price/trigger-1)>.0025 ||
+      (z.breakLevel!==undefined && (long?price<=z.breakLevel:price>=z.breakLevel))) return null;
   const loss=d*(e-stop)+e*c.entry+stop*c.exit;
   const gain=d*(tp-e)-e*c.entry-tp*c.exit;
   const rr=gain/loss, cost=e*(1+c.entry)+Math.max(e,stop,tp)*c.exit;
@@ -86,26 +120,36 @@ async function scan(env) {
   const x=bars(r15.result.list,M15,t), end=x.at(-1).t+M15;
   const h=bars(r4.result.list,H4,end), tick=Number(s.priceFilter.tickSize);
   if (!(tick>0)) throw Error("Нет шага цены.");
-  const z=setup(h,x,tick);
+  const classic=setup(h,x,tick);
+  const expanded=env.SIGNAL_MODE==="expanded";
+  const fresh=expanded?breakoutSetup(h,x,tick):null;
+  const choices=[classic,fresh].filter(Boolean);
   const no = reason => ({end,text:null,status:"BTCUSDT | "+at(end)+"\nНет сигнала: "+reason});
-  if (!z) return no("нет подтверждённого сетапа 4H/15m.");
+  if (!choices.length) return no(expanded?"нет подтверждённого возврата за EMA20 или пробоя диапазона.":"нет подтверждённого сетапа 4H/15m.");
   const now=r15.result.list.find(a=>+a[0]===end);
   if (!now) throw Error("Нет текущей свечи для проверки отмены.");
-  if (+now[3]<=Math.min(z.sl,z.tp) || +now[2]>=Math.max(z.sl,z.tp))
-    return no("свеча уже коснулась SL или TP после подтверждения.");
+  const valid=choices.filter(z=>+now[3]>Math.min(z.sl,z.tp)&&+now[2]<Math.max(z.sl,z.tp));
+  if(!valid.length)return no("свеча уже коснулась SL или TP после подтверждения.");
   const qr=await market("tickers");
   if (!(end<=qr.time && qr.time<end+M15 && Math.abs(Date.now()-qr.time)<120000))
     throw Error("Котировка устарела.");
-  const q=qr.result.list[0], price=Number(z.long?q.ask1Price:q.bid1Price);
-  const p=calc(z,price,s.lotSizeFilter,c);
-  if (!p) return no("цена ушла, чистый R/R ниже порога или объём меньше минимума.");
+  const q=qr.result.list[0];
+  const result=valid.map(z=>{
+    const price=Number(z.long?q.ask1Price:q.bid1Price);
+    return {z,price,p:calc(z,price,s.lotSizeFilter,c)};
+  }).find(x=>x.p);
+  if (!result) return no("цена ушла, чистый R/R ниже порога или объём меньше минимума.");
+  const {z,price,p}=result;
   const text=[
     "BTCUSDT | "+(z.long?"LONG":"SHORT")+" | "+at(end),
-    "Сетап: возврат за EMA20 на 15m в направлении тренда 4H.",
+    z.strategy==="BREAKOUT"
+      ?"Сетап: пробой 6-часового диапазона на 15m по тренду 4H. Граница: "+nfmt(z.breakLevel,tick)
+      :"Сетап: возврат за EMA20 на 15m в направлении тренда 4H.",
     "Entry (котировка): "+nfmt(price,tick), "SL: "+nfmt(z.sl,tick),
     "TP: "+nfmt(z.tp,tick), "Объём: "+nfmt(p.qty,p.step)+" BTC при 1×",
     "Чистый R/R 1:"+p.rr.toFixed(2)+" | убыток ~"+p.loss.toFixed(2)+" USDT | прибыль ~"+p.gain.toFixed(2)+" USDT",
-    "Отмена до входа: SL/TP уже задет или наступило "+at(end+M15)+". Если цена ушла, пересчитай.",
+    "Отмена до входа: SL/TP уже задет или наступило "+at(end+M15)+". "+
+      (z.strategy==="BREAKOUT"?"Если цена вернулась внутрь диапазона, не входи. ":"")+"Если цена ушла, пересчитай.",
     "Funding не учтён. Фактический убыток может быть больше. Ордера только вручную."].join("\n");
   return {end,text,status:text,model:makeRow(end,qr.time,z,p,price,c)};
 }
@@ -138,7 +182,7 @@ const DAY=86400000, M1=60000, HORIZON=DAY;
 const dayKey=ms=>"sig:"+new Date(ms).toISOString().slice(0,10);
 const tags={WAIT:"ожидает входа",OPEN:"открыта (модель)",NO_FILL:"не было входа",CANCEL:"отмена до входа",SL:"стоп",TP:"цель",TIME:"выход по времени"};
 function makeRow(end, issued, z, p, price, c) {
-  return {end,issued,side:z.long?"LONG":"SHORT",price,sl:z.sl,tp:z.tp,qty:p.qty,
+  return {end,issued,side:z.long?"LONG":"SHORT",strategy:z.strategy||"EMA20",price,sl:z.sl,tp:z.tp,qty:p.qty,
     entryFee:c.entry,exitFee:c.exit,slip:c.slip,risk:p.loss,state:"WAIT",
     scanAt:Math.ceil((issued+1)/M1)*M1,expire:end+M15};
 }
@@ -216,8 +260,8 @@ function sayStats(rows,forward=false) {
   ].join("\n");
 }
 function table(rows) {
-  const cols=["Закрытие сигнальной свечи","Сигнал выдан","Сторона","Котировка входа","SL","TP","BTC","Риск USDT","Состояние","Начало свечи входа","Исход зафиксирован","Результат USDT (модель)","Результат R"];
-  return [cols.join(";"),...rows.map(x=>[at(x.end),at(x.issued),x.side,x.price,x.sl,x.tp,x.qty,x.risk.toFixed(4),
+  const cols=["Закрытие сигнальной свечи","Сигнал выдан","Сторона","Сценарий","Котировка входа","SL","TP","BTC","Риск USDT","Состояние","Начало свечи входа","Исход зафиксирован","Результат USDT (модель)","Результат R"];
+  return [cols.join(";"),...rows.map(x=>[at(x.end),at(x.issued),x.side,x.strategy||"EMA20",x.price,x.sl,x.tp,x.qty,x.risk.toFixed(4),
     tags[x.state]||(x.state==="SKIP"?"пропуск: уже есть позиция":"нет данных"),
     x.opened!==undefined?at(x.opened):"",x.closed!==undefined?at(x.closed):"",
     x.pnl?.toFixed(4)||"",x.r?.toFixed(4)||""].join(";"))].join("\r\n");
@@ -410,7 +454,56 @@ async function scheduled(controller,e) {
 }
 export default {
   fetch(r,e,ctx) {
-    return new URL(r.url).pathname===webhookPath ? telegramUpdate(r,e,ctx) : admin(r,e);
+    const path=new URL(r.url).pathname;
+    if(path==="/diagnostic"&&r.method==="GET")return diagnosticPage();
+    if(path==="/diagnostic-data")return diagnosticData(r,e);
+    return path===webhookPath ? telegramUpdate(r,e,ctx) : admin(r,e);
   },
   scheduled
 };
+
+const DIAG_JS="const M1=60000,M15=900000,H4=14400000,HORIZON=86400000;\nconst tags={WAIT:\"ожидает входа\",OPEN:\"открыта (модель)\",NO_FILL:\"не было входа\",CANCEL:\"отмена до входа\",SL:\"стоп\",TP:\"цель\",TIME:\"выход по времени\"};\nconst at = ms => new Date(ms + 10800000).toISOString().slice(0, 16).replace(\"T\", \" \") + \" МСК\";\nconst roundDown = (n, step) => Math.floor(n / step) * step;\nconst roundUp = (n, step) => Math.ceil(n / step) * step;\nconst digits = x => Math.max(0, ((String(x).split(\".\")[1] || \"\").length));\nconst nfmt = (x, step) => x.toFixed(digits(step));\nfunction ema(xs,n) {\n  let a = xs.slice(0,n).reduce((x,y)=>x+y.c,0)/n;\n  const out = [a];\n  for (const x of xs.slice(n)) { a+=2/(n+1)*(x.c-a); out.push(a); }\n  return out;\n}\nfunction setup(h,x,tick) {\n  const fast=ema(h,50).at(-1), slow=ema(h,200).at(-1), c4=h.at(-1).c;\n  const long=c4>fast && fast>slow, short=c4<fast && fast<slow;\n  if (!long && !short) return null;\n  const a=x.at(-1), b=x.at(-2), e=ema(x,20), hist=x.slice(-97,-1);\n  const nearby=(i)=>[hist[i-2],hist[i-1],hist[i+1],hist[i+2]];\n  const ext = hist.slice(2,-2).filter((z,k)=>long\n    ? z.h>a.h && nearby(k+2).every(y=>z.h>y.h)\n    : z.l<a.l && nearby(k+2).every(y=>z.l<y.l));\n  if (!ext.length) return null;\n  const buf=Math.max(tick,x.slice(-15,-1).reduce((s,z)=>s+z.h-z.l,0)/14*.15);\n  if (long && b.c<=e.at(-2) && a.c>e.at(-1) && a.c>b.h)\n    return {long, sl:roundDown(Math.min(...x.slice(-3).map(z=>z.l))-buf,tick),\n      tp:roundDown(Math.min(...ext.map(z=>z.h))-tick,tick), trigger:a.c};\n  if (short && b.c>=e.at(-2) && a.c<e.at(-1) && a.c<b.l)\n    return {long, sl:roundUp(Math.max(...x.slice(-3).map(z=>z.h))+buf,tick),\n      tp:roundUp(Math.max(...ext.map(z=>z.l))+tick,tick), trigger:a.c};\n  return null;\n}\nfunction trendDirection(h) {\n  const close=h.at(-1).c, fast=ema(h,50).at(-1), slow=ema(h,200).at(-1);\n  return close>fast&&fast>slow?1:close<fast&&fast<slow?-1:0;\n}\nfunction breakoutSetup(h,x,tick,bias=trendDirection(h),j=h.length-1,i=x.length-1) {\n  if(!bias||i<24)return null;\n  const long=bias===1,a=x[i];\n  let hi=-Infinity,lo=Infinity,mean=0;\n  for(let k=i-24;k<i;k++){\n    const b=x[k];hi=Math.max(hi,b.h);lo=Math.min(lo,b.l);mean+=b.h-b.l;\n  }\n  mean/=24;\n  if(!(mean>0&&a.h>a.l))return null;\n  const level=long?hi:lo, pad=Math.max(tick,mean*.10);\n  if(long?!(a.c>=hi+pad&&a.c-a.o>=.60*mean&&(a.h-a.c)<=(a.h-a.l)/3):\n          !(a.c<=lo-pad&&a.o-a.c>=.60*mean&&(a.c-a.l)<=(a.h-a.l)/3))return null;\n  let tp=long?Infinity:-Infinity;\n  function pivots(candles,first,last,edge){\n    // Pivot and both confirmation candles must precede the signal (or be closed 4H candles).\n    for(let k=Math.max(2,first);k<=last-2;k++){\n      const p=candles[k], n1=candles[k-1], n2=candles[k-2], n3=candles[k+1], n4=candles[k+2];\n      if(long&&p.h>=edge+tick*2&&p.h<tp&&p.h>Math.max(n1.h,n2.h,n3.h,n4.h))tp=p.h;\n      if(!long&&p.l<=edge-tick*2&&p.l>tp&&p.l<Math.min(n1.l,n2.l,n3.l,n4.l))tp=p.l;\n    }\n  }\n  pivots(x,i-192,i-1,long?a.h:a.l);\n  pivots(h,j-119,j,long?a.h:a.l);\n  if(!Number.isFinite(tp))return null;\n  const buffer=Math.max(tick,mean*.15);\n  const sl=long?roundDown(Math.min(level,a.l)-buffer,tick):roundUp(Math.max(level,a.h)+buffer,tick);\n  const target=long?roundDown(tp-tick,tick):roundUp(tp+tick,tick);\n  return {long,sl,tp:target,trigger:a.c,breakLevel:level,strategy:\"BREAKOUT\"};\n}\nfunction calc(z, price, lot, c) {\n  const {long, sl, tp, trigger}=z, d=long?1:-1;\n  const [lo,hi]=long?[sl,tp]:[tp,sl];\n  const e=price*(1+d*c.slip), stop=sl*(1-d*c.slip);\n  if (!(lo<price && price<hi && lo<e && e<hi) || Math.abs(price/trigger-1)>.0025 ||\n      (z.breakLevel!==undefined && (long?price<=z.breakLevel:price>=z.breakLevel))) return null;\n  const loss=d*(e-stop)+e*c.entry+stop*c.exit;\n  const gain=d*(tp-e)-e*c.entry-tp*c.exit;\n  const rr=gain/loss, cost=e*(1+c.entry)+Math.max(e,stop,tp)*c.exit;\n  const step=Number(lot.qtyStep), cap=Number(lot.maxMktOrderQty);\n  const rawQty=Math.min(c.balance*c.risk/loss,c.balance/cost,cap);\n  const qty=roundDown(rawQty,step);\n  if (!(step>0 && rawQty>=qty && qty>=Number(lot.minOrderQty) &&\n        qty*price>=Number(lot.minNotionalValue) && qty>0 && rr>=c.rr)) return null;\n  return {qty, step, rr, loss:qty*loss, gain:qty*gain};\n}\nfunction makeRow(end, issued, z, p, price, c) {\n  return {end,issued,side:z.long?\"LONG\":\"SHORT\",strategy:z.strategy||\"EMA20\",price,sl:z.sl,tp:z.tp,qty:p.qty,\n    entryFee:c.entry,exitFee:c.exit,slip:c.slip,risk:p.loss,state:\"WAIT\",\n    scanAt:Math.ceil((issued+1)/M1)*M1,expire:end+M15};\n}\nfunction finish(a,state,t,price) {\n  a.state=state;\n  a.closed=t;\n  if (price===undefined) return;\n  const long=a.side===\"LONG\", d=long?1:-1;\n  const execExit=state===\"TP\"?price:price*(1-d*a.slip);\n  const execEntry=a.price*(1+d*a.slip);\n  a.pnl=a.qty*(d*(execExit-execEntry)-execEntry*a.entryFee-execExit*a.exitFee);\n  a.r=a.pnl/a.risk;\n}\nfunction advance(a,bars,tf,knownOpen=false) {\n  const long=a.side===\"LONG\";\n  for (const b of bars) {\n    if (b.t<a.scanAt) continue;\n    if (b.t!==a.scanAt) break; // hold on data gaps, never invent a fill\n    const stop=long?b.l<=a.sl:b.h>=a.sl;\n    const target=long?b.h>=a.tp:b.l<=a.tp;\n    const stopAtOpen=long?b.o<=a.sl:b.o>=a.sl;\n    const targetAtOpen=long?b.o>=a.tp:b.o<=a.tp;\n    let atOpen=a.state===\"OPEN\";\n    if (a.state===\"WAIT\") {\n      if (b.t>=a.expire) {finish(a,\"NO_FILL\",a.expire);break;}\n      if (stopAtOpen || targetAtOpen) {finish(a,\"CANCEL\",b.t);break;}\n      const fill=knownOpen || (long?b.l<a.price:b.h>a.price);\n      if (!fill && (stop||target)) {finish(a,\"CANCEL\",b.t+tf);break;}\n      if (!fill) {a.scanAt=b.t+tf;continue;}\n      atOpen=knownOpen || (long?b.o<a.price:b.o>a.price);\n      a.state=\"OPEN\";a.opened=b.t;\n    }\n    // A gap at the open precedes intrabar extremes. Otherwise score ambiguous SL/TP as SL.\n    if (atOpen && stopAtOpen) {finish(a,\"SL\",b.t,b.o);break;}\n    if (atOpen && targetAtOpen) {finish(a,\"TP\",b.t,a.tp);break;}\n    if (stop) {finish(a,\"SL\",b.t+tf,a.sl);break;}\n    if (target && atOpen) {finish(a,\"TP\",b.t+tf,a.tp);break;}\n    if (b.t+tf>=a.opened+HORIZON) {finish(a,\"TIME\",b.t+tf,b.c);break;}\n    a.scanAt=b.t+tf;\n  }\n}\nfunction requireFull(xs,start,end,tf) {\n  if(xs.length!==(end-start)/tf || xs.some((b,i)=>b.t!==start+i*tf))\n    throw Error(\"В истории пропущены свечи. Результат не рассчитан.\");\n}\nfunction sayStats(rows,forward=false) {\n  const all=rows.filter(x=>Number.isFinite(x.r)).sort((a,b)=>a.closed-b.closed);\n  const sum=all.reduce((s,x)=>s+x.r,0), win=all.filter(x=>x.r>0).length;\n  let value=0,peak=0,dd=0;\n  if (!forward) for(const x of all) {value+=x.r;peak=Math.max(peak,value);dd=Math.max(dd,peak-value);}\n  const count=state=>rows.filter(x=>x.state===state).length;\n  return [\n    \"Записей: \"+rows.length+\" | закрытых: \"+all.length,\n    \"TP: \"+count(\"TP\")+\" | SL: \"+count(\"SL\")+\" | по времени: \"+count(\"TIME\"),\n    ...(forward?[\"Без входа: \"+(count(\"NO_FILL\")+count(\"CANCEL\"))+\" | ожидают: \"+count(\"WAIT\")+\" | открыты: \"+count(\"OPEN\")]:[]),\n    all.length?\"Доля прибыльных: \"+(100*win/all.length).toFixed(1)+\"% | средний результат: \"+(sum/all.length).toFixed(2)+\"R\":\"Закрытых исходов пока нет.\",\n    ...(all.length&&!forward?[\"Сумма: \"+sum.toFixed(2)+\"R | просадка по закрытым исходам: \"+dd.toFixed(2)+\"R\"]:[])\n  ].join(\"\\n\");\n}\nfunction table(rows) {\n  const cols=[\"Закрытие сигнальной свечи\",\"Сигнал выдан\",\"Сторона\",\"Сценарий\",\"Котировка входа\",\"SL\",\"TP\",\"BTC\",\"Риск USDT\",\"Состояние\",\"Начало свечи входа\",\"Исход зафиксирован\",\"Результат USDT (модель)\",\"Результат R\"];\n  return [cols.join(\";\"),...rows.map(x=>[at(x.end),at(x.issued),x.side,x.strategy||\"EMA20\",x.price,x.sl,x.tp,x.qty,x.risk.toFixed(4),\n    tags[x.state]||(x.state===\"SKIP\"?\"пропуск: уже есть позиция\":\"нет данных\"),\n    x.opened!==undefined?at(x.opened):\"\",x.closed!==undefined?at(x.closed):\"\",\n    x.pnl?.toFixed(4)||\"\",x.r?.toFixed(4)||\"\"].join(\";\"))].join(\"\\r\\n\");\n}\nfunction diagnose(z,price,lot,c) {\n  const d=z.long?1:-1, e=price*(1+d*c.slip), s=z.sl*(1-d*c.slip);\n  const [lo,hi]=z.long?[z.sl,z.tp]:[z.tp,z.sl];\n  if(!(lo<price&&price<hi&&lo<e&&e<hi) || Math.abs(price/z.trigger-1)>.0025 ||\n    (z.breakLevel!==undefined && (z.long?price<=z.breakLevel:price>=z.breakLevel)))return \"price\";\n  const loss=d*(e-s)+e*c.entry+s*c.exit, gain=d*(z.tp-e)-e*c.entry-z.tp*c.exit;\n  if(gain/loss<c.rr)return \"rr\";\n  const step=Number(lot.qtyStep), minimum=roundUp(Math.max(Number(lot.minOrderQty),Number(lot.minNotionalValue)/price),step);\n  if(minimum>Number(lot.maxMktOrderQty))return \"size\";\n  const riskCap=c.balance*c.risk/loss;\n  const fundsCap=c.balance/(e*(1+c.entry)+Math.max(e,s,z.tp)*c.exit);\n  if(riskCap<minimum&&fundsCap<minimum)return \"both\";\n  if(riskCap<minimum)return \"risk\";\n  if(fundsCap<minimum)return \"margin\";\n  return \"size\";\n}\nfunction candidates(h,x,tick,start,expanded=false) {\n  const counts={bars:0,trend:0,cross:0,target:0,breakout:0,missing:0,invalid:0,price:0,rr:0,risk:0,margin:0,both:0,size:0,overlap:0,accepted:0};\n  const items=[], cached=new Map(), ev=ema(x,20);\n  let j=0;\n  for(let i=399;i+1<x.length;i++){\n    const s=x[i], end=s.t+M15;\n    if(end<start)continue;\n    counts.bars++;\n    while(j+1<h.length&&h[j+1].t+H4<=end)j++;\n    if(j<399||h[j].t+H4>end)throw Error(\"Недостаточно завершённых 4H свечей для расчёта.\");\n    if(!cached.has(j)){\n      const hs=h.slice(j-399,j+1),f=ema(hs,50).at(-1),v=ema(hs,200).at(-1),p=h[j].c;\n      cached.set(j,p>f&&f>v?1:p<f&&f<v?-1:0);\n    }\n    const b=cached.get(j), k=i-19;\n    if(!b)continue;\n    counts.trend++;\n    const trigger=b===1?x[i-1].c<=ev[k-1]&&s.c>ev[k]&&s.c>x[i-1].h:\n      x[i-1].c>=ev[k-1]&&s.c<ev[k]&&s.c<x[i-1].l;\n    if(trigger){\n      counts.cross++;\n      const z=setup(h.slice(j-399,j+1),x.slice(i-399,i+1),tick);\n      if(z){counts.target++;items.push({z,end,i});}\n    }\n    if(expanded){\n      const zz=breakoutSetup(h,x,tick,b,j,i);\n      if(zz){counts.breakout++;items.push({z:zz,end,i});}\n    }\n  }\n  return {counts,items};\n}\nfunction evaluate(prep,minuteData,x,c,lot) {\n  const {counts,items}=prep, rows=[];\n  let occupied=-Infinity;\n  for(const a of items){\n    const {z,end,i}=a, mins=minuteData.get(end);\n    if(!mins||mins.length!==15||mins.some((b,k)=>b.t!==end+k*M1)){counts.missing++;continue;}\n    if(mins[0].l<=Math.min(z.sl,z.tp)||mins[0].h>=Math.max(z.sl,z.tp)){counts.invalid++;continue;}\n    const entry=mins[1].o, p=calc(z,entry,lot,c);\n    if(!p){counts[diagnose(z,entry,lot,c)]++;continue;}\n    if(end+M1<occupied){counts.overlap++;continue;}\n    counts.accepted++;\n    const row=makeRow(end,end+M1,z,p,entry,c);\n    row.scanAt=end+M1;\n    advance(row,mins.slice(1),M1,true);\n    if(row.state===\"OPEN\") {\n      const first=i+2, window=x.slice(first,first+97);\n      for(const b of window){\n        if(row.state!==\"OPEN\")break;\n        if(b.t>=row.opened+HORIZON){\n          const price=lastClose(window,b,mins);\n          finish(row,\"TIME\",b.t,price);\n          break;\n        }\n        // Stop/TP checks first while inside a 15m bar; on the last bar close, apply the max hold.\n        advance(row,[b],M15,true);\n      }\n    }\n    occupied=row.closed??Infinity;\n    rows.push(row);\n  }\n  return rows;\n}\nfunction lastClose(window,b,mins){\n  const k=window.indexOf(b);\n  return k>0?window[k-1].c:mins.at(-1).c;\n}\nfunction describe(d,rows) {\n  const labels={bars:\"Проверено закрытых свечей 15m\",trend:\"Есть направление 4H\",cross:\"Подтверждён возврат 15m\",target:\"EMA20: есть цель по структуре\",breakout:\"Пробой: есть импульс и цель\",missing:\"Нет полного участка 1m\",invalid:\"SL/TP уже задет за первую минуту\",price:\"Цена ушла или вне SL/TP\",rr:\"Чистый R/R ниже порога\",risk:\"Лимит риска не позволяет минимальный ордер\",margin:\"Не хватает маржи на минимальный ордер\",both:\"Не хватает и риска, и маржи\",size:\"Ограничения/округление объёма\",overlap:\"Пропущено: предыдущая позиция не закрыта\",accepted:\"Вошли по модели\"};\n  return Object.keys(labels).map(k=>labels[k]+\": \"+d[k]).join(\"\\n\")+\"\\n\\n\"+sayStats(rows);\n}\nasync function requestData(key,payload){\n  const r=await fetch(\"/diagnostic-data\",{method:\"POST\",headers:{\"content-type\":\"application/json\"},body:JSON.stringify({key,...payload}),cache:\"no-store\"});\n  if(!r.ok)throw Error(await r.text());\n  return r.json();\n}\nfunction wire(){\n  const form=document.querySelector(\"form\"), output=document.querySelector(\"pre\"), button=form.querySelector(\"button\");\n  const download=document.querySelector(\"#download\");\n  let csvUrl;\n  form.addEventListener(\"submit\",async ev=>{\n    ev.preventDefault();\n    let key=form.elements.key.value;\n    form.elements.key.value=\"\";\n    button.disabled=true;download.hidden=true;\n    if(csvUrl){URL.revokeObjectURL(csvUrl);csvUrl=null;}\n    try{\n      output.textContent=\"Загружаю 4H и параметры…\";\n      const head=await requestData(key,{part:\"init\"});\n      const {anchor,start,h,lot,tick,c}=head;\n      const x=[];\n      requireFull(h,Math.floor(start/H4)*H4-400*H4,Math.floor(anchor/H4)*H4,H4);\n      for(let segment=0;segment<6;segment++){\n        output.textContent=\"Загружаю свечи 15m: \"+(segment+1)+\" из 6…\";\n        const r=await requestData(key,{part:\"15m\",anchor,segment});\n        requireFull(r.x,r.start,r.end,M15);\n        x.push(...r.x);\n      }\n      requireFull(x,start-400*M15,anchor,M15);\n      const prep=candidates(h,x,tick,start,true), minuteData=new Map();\n      const original={counts:{...prep.counts,breakout:0},items:prep.items.filter(a=>a.z.strategy!==\"BREAKOUT\")};\n      const unique=[...new Set(prep.items.map(a=>a.end))];\n      for(let i=0;i<unique.length;i+=6){\n        output.textContent=\"Уточняю входы по 1m: \"+i+\" из \"+unique.length+\"…\";\n        const batch=unique.slice(i,i+6);\n        const r=await requestData(key,{part:\"1m\",anchor,times:batch});\n        for(const [t,b] of r.rows)minuteData.set(t,b);\n      }\n      const baselineRows=evaluate(original,minuteData,x,c,lot);\n      const rows=evaluate(prep,minuteData,x,c,lot);\n      const nBreak=rows.filter(a=>a.strategy===\"BREAKOUT\").length;\n      output.textContent=at(start)+\" → \"+at(anchor)+\"\\n\\nТЕКУЩИЕ ПРАВИЛА (EMA20)\\n\"+describe(original.counts,baselineRows)+\n        \"\\n\\nРАСШИРЕННЫЕ (EMA20 + ПРОБОЙ)\\n\"+describe(prep.counts,rows)+\"\\nИз них пробоев: \"+nBreak;\n      csvUrl=URL.createObjectURL(new Blob([\"\\ufeff\"+table(rows)],{type:\"text/csv;charset=utf-8\"}));\n      download.href=csvUrl;download.hidden=false;\n    } catch(err){output.textContent=\"Не удалось завершить: \"+err.message;}\n    finally{key=\"\";button.disabled=false;}\n  });\n}\nwire();\n";
+function diagnosticPage(){
+  const nonce=crypto.randomUUID().replaceAll("-","");
+  const body='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'+
+    '<title>Диагностика BTCUSDT</title><style nonce="'+nonce+'">body{font:16px system-ui;max-width:48rem;margin:1.5rem auto;padding:0 1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}input,button{font:inherit;margin:.3rem 0}</style>'+
+    '<h1>Сравнение BTCUSDT · 180 дней</h1><p>Модель: 120 USDT, риск 0,5%, плечо 1×. Комиссии, порог R/R и проскальзывание из настроек Worker. Вход по открытию минуты через 60 секунд после закрытия 15m, без исторического стакана. Максимум одна позиция одновременно. Funding не учтён. Сравниваем EMA20 и EMA20 + пробой на одних свечах. Если оба сигнала подходят одновременно, у EMA20 приоритет. CSV содержит сделки расширенного режима. Запуск теста не меняет настройки бота.</p>'+
+    '<form><label>SETUP_KEY <input name="key" type="password" minlength="20" maxlength="100" required></label> <button>Запустить</button></form><pre aria-live="polite"></pre>'+
+    '<p><a id="download" download="BTCUSDT-180d.csv" hidden>Скачать CSV сделок</a></p><p><a href="/">Назад к боту</a></p><script nonce="'+nonce+'">'+DIAG_JS+'</script>';
+  return new Response(body,{headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer",
+    "content-security-policy":"default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'"}});
+}
+const diagJson=obj=>Response.json(obj,{headers:{"cache-control":"no-store"}});
+async function diagnosticData(r,e){
+  if(r.method!=="POST"||r.headers.get("origin")!==new URL(r.url).origin)return plain("Forbidden",403);
+  const l=Number(r.headers.get("content-length"));
+  if(!(l>0&&l<=2048)||!(r.headers.get("content-type")||"").startsWith("application/json"))return plain("Invalid request",400);
+  let b;
+  try {b=await r.json();} catch {return plain("Invalid JSON",400);}
+  if(!/^[A-Za-z0-9_-]{20,100}$/.test(e.SETUP_KEY||"") || typeof b?.key!=="string"||!same(b.key,e.SETUP_KEY))
+    return plain("Неверный SETUP_KEY.",403);
+  const latest=Math.floor(Date.now()/M15)*M15, duration=180*DAY;
+  try{
+    if(b.part==="init"){
+      const start=latest-duration, endH=Math.floor(latest/H4)*H4, startH=Math.floor(start/H4)*H4-400*H4;
+      const [instruments,h]=await Promise.all([market("instruments-info"),range(240,startH,endH)]);
+      const s=instruments.result.list[0], tick=Number(s?.priceFilter?.tickSize);
+      if(!(tick>0))throw Error("Bybit не вернул параметры BTCUSDT.");
+      return diagJson({anchor:latest,start,h,tick,lot:s.lotSizeFilter,c:{...params(e),balance:120,risk:.005}});
+    }
+    const anchor=b.anchor;
+    if(!Number.isSafeInteger(anchor)||anchor%M15!==0||anchor>latest||latest-anchor>DAY)
+      return plain("Срок теста истёк, запусти заново.",400);
+    const start=anchor-duration;
+    if(b.part==="15m"&&Number.isInteger(b.segment)&&b.segment>=0&&b.segment<6){
+      const a=start+b.segment*30*DAY-(b.segment===0?400*M15:0),z=start+(b.segment+1)*30*DAY;
+      return diagJson({x:await range(15,a,z),start:a,end:z});
+    }
+    if(b.part==="1m"&&Array.isArray(b.times)&&b.times.length>0&&b.times.length<=6&&
+       b.times.every(t=>Number.isSafeInteger(t)&&t%M15===0&&t>=start&&t+M15<=anchor)){
+      const rows=await Promise.all([...new Set(b.times)].map(async t=>[t,await range(1,t,t+M15)]));
+      return diagJson({rows});
+    }
+    return plain("Invalid segment",400);
+  }catch(err){return plain(err.message,502);}
+}
